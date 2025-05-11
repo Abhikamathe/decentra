@@ -1,0 +1,434 @@
+import React, { useState, useEffect } from 'react';
+import { BrowserProvider, Contract } from "ethers";
+import PostContractABI from './PostContractABI.json';
+import './Feed.css';
+import { Buffer } from 'buffer';
+import { ipfsService } from '../../services/ipfsService';
+import { useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
+import logo from './logo.png';
+
+const contractAddress = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
+
+const Feed = ({ connectedAccount }) => {
+  const [posts, setPosts] = useState([]);
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [newPost, setNewPost] = useState({ description: '' });
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [registeredUsers, setRegisteredUsers] = useState([]);
+  const [userCount, setUserCount] = useState(0);
+  const [likeLoading, setLikeLoading] = useState({});
+  const [showCommentForm, setShowCommentForm] = useState({});
+  const [commentText, setCommentText] = useState({});
+  const [showPostActions, setShowPostActions] = useState({});
+  const [downloadLoading, setDownloadLoading] = useState({});
+  const [fileType, setFileType] = useState('image'); // Add state for file type
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (!event.target.closest('.post-actions-dropdown')) {
+        setShowPostActions({});
+      }
+    };
+  
+    document.addEventListener('click', handleClickOutside);
+    return () => {
+      document.removeEventListener('click', handleClickOutside);
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleModalClickOutside = (event) => {
+      if (event.target.className === 'modal-overlay') {
+        setIsModalOpen(false);
+        setNewPost({ description: '' });
+        setSelectedFile(null);
+      }
+    };
+  
+    document.addEventListener('click', handleModalClickOutside);
+    return () => {
+      document.removeEventListener('click', handleModalClickOutside);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (connectedAccount) {
+      fetchPosts();
+      fetchRegisteredUsers();
+    }
+  }, [connectedAccount]);
+
+  const getContract = async () => {
+    if (!window.ethereum) throw new Error("MetaMask is not installed.");
+    const provider = new BrowserProvider(window.ethereum);
+    const signer = await provider.getSigner();
+    return new Contract(contractAddress, PostContractABI, signer);
+  };
+
+  const fetchPosts = async () => {
+    try {
+      setLoading(true);
+      const contract = await getContract();
+      
+      const feedPosts = await contract.getFeedPosts();
+      console.log("Global feed posts:", feedPosts.length);
+  
+      const formattedPosts = feedPosts
+        .filter(post => !post.isDeleted)
+        .map(post => ({
+          contentHash: post.contentHash,
+          description: post.description,
+          author: post.author,
+          authorUsername: post.authorUsername || 'Anonymous',
+          timestamp: post.timestamp?.toString() || '0',
+          likesCount: post.likesCount?.toString() || '0',
+          commentCount: post.commentCount?.toString() || '0',
+          comments: post.comments.map(comment => ({
+            username: comment.commenterUsername || 'Anonymous',
+            text: comment.commentText
+          })),
+          imageUrl: `https://ipfs.io/ipfs/${post.contentHash}`,
+          fileExtension: post.fileExtension // Include file extension
+        }));
+  
+      setPosts(formattedPosts.sort((a, b) => Number(b.timestamp) - Number(a.timestamp)));
+    } catch (error) {
+      console.error('Error fetching global feed posts:', error);
+      setPosts([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchRegisteredUsers = async () => {
+    try {
+      const contract = await getContract();
+      const feedPosts = await contract.getFeedPosts();
+      const uniqueUsers = [...new Set(feedPosts
+        .filter(post => !post.isDeleted)
+        .map(post => ({
+          address: post.author,
+          username: post.authorUsername
+        }))
+      )];
+      setRegisteredUsers(uniqueUsers);
+      setUserCount(uniqueUsers.length);
+    } catch (error) {
+      console.error('Error fetching users:', error);
+    }
+  };
+
+  const handlePostSubmit = async (event) => {
+    event.preventDefault();
+    if (!selectedFile || !newPost.description) {
+      alert('Please select a file and add a description');
+      return;
+    }
+    console.log(`Starting upload of ${fileType}...`); // Debugging output
+
+    setLoading(true);
+    try {
+      const contract = await getContract();
+      const reader = new FileReader();
+      
+      const result = await new Promise((resolve, reject) => {
+        reader.onloadend = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsArrayBuffer(selectedFile);
+      });
+
+      const contentHash = await ipfsService.uploadFile(Buffer.from(result));
+
+      if (fileType === 'image') {
+        // Normal process for image
+        const tx = await contract.createPost(contentHash, newPost.description, fileType);
+        await tx.wait();
+      } else if (fileType === 'video') {
+        // Different function for video
+        await handleVideoPost(contentHash, newPost.description);
+      }
+
+      console.log('Upload complete'); // Debugging output
+      setNewPost({ description: '' });
+      setSelectedFile(null);
+      await fetchPosts();
+      await fetchRegisteredUsers();
+      alert('Post created successfully!');
+    } catch (error) {
+      console.error('Error creating post:', error);
+      alert('Failed to create post: ' + (error.message || 'Unknown error'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVideoPost = async (contentHash, description) => {
+    try {
+      const contract = await getContract();
+      // Informative badge for video
+      const videoBadge = "video_post";
+      const tx = await contract.createVideoPost(contentHash, description, videoBadge);
+      await tx.wait();
+    } catch (error) {
+      console.error('Error creating video post:', error);
+      alert('Failed to create video post: ' + (error.message || 'Unknown error'));
+    }
+  };
+
+  const handleLike = async (contentHash) => {
+    try {
+      setLikeLoading(prev => ({ ...prev, [contentHash]: true }));
+      const contract = await getContract();
+      
+      const tx = await contract.likePost(contentHash);
+      await tx.wait();
+      
+      await fetchPosts();
+    } catch (error) {
+      console.error('Error liking post:', error);
+      if (error.message.includes("Already liked this post")) {
+        alert("You have already liked this post!");
+      } else {
+        alert('Failed to like post: ' + (error.message || 'Unknown error'));
+      }
+    } finally {
+      setLikeLoading(prev => ({ ...prev, [contentHash]: false }));
+    }
+  };
+
+  const handleComment = async (contentHash) => {
+    try {
+      if (!commentText[contentHash]?.trim()) {
+        alert('Please enter a comment');
+        return;
+      }
+      const contract = await getContract();
+      const tx = await contract.commentOnPost(contentHash, commentText[contentHash]);
+      await tx.wait();
+      setCommentText(prev => ({ ...prev, [contentHash]: '' }));
+      setShowCommentForm(prev => ({ ...prev, [contentHash]: false }));
+      await fetchPosts();
+    } catch (error) {
+      console.error('Error adding comment:', error);
+      alert('Failed to add comment: ' + (error.message || 'Unknown error'));
+    }
+  };
+
+  const handleDownloadPost = async (post) => {
+    try {
+      setDownloadLoading(prev => ({ ...prev, [post.contentHash]: true }));
+      
+      const response = await fetch(post.imageUrl);
+      if (!response.ok) throw new Error('Failed to fetch image');
+      
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `post-${post.contentHash.slice(0, 8)}.jpg`;
+      document.body.appendChild(a);
+      a.click();
+      
+      // Cleanup
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+      
+    } catch (error) {
+      console.error('Error downloading post:', error);
+      alert('Failed to download post: ' + error.message);
+    } finally {
+      setDownloadLoading(prev => ({ ...prev, [post.contentHash]: false }));
+    }
+  };
+
+  const handleSharePost = (post) => {
+    const postUrl = `${window.location.origin}/post/${post.contentHash}`;
+    navigator.clipboard.writeText(postUrl);
+    alert('Post link copied to clipboard!');
+  };
+
+  return (
+    <>
+      <nav className="feed-navbar">
+        <div className="nav-left">
+          <Link to="/feed" className="nav-logo">
+            <img src={logo} alt="Logo" className="nav-logo-image" />
+            Decentra
+          </Link>
+        </div>
+        <div className="nav-center">
+          <span className="nav-caption">"SHATTER THE CHAINS OF ALGORITHMIC OPPRESSION!"</span>
+        </div>
+        <div className="nav-right">
+          <button className="upload-btn" onClick={() => setIsModalOpen(true)}>
+            Upload Post
+          </button>
+          <Link to="/profile" className="nav-link">Profile</Link>
+          <span className="nav-stats">posts: {userCount}</span>
+        </div>
+      </nav>
+      
+      {isModalOpen && (
+        <div className="modal-overlay">
+          <div className="modal-content">
+            <button className="close-modal" onClick={() => {
+              setIsModalOpen(false);
+              setNewPost({ description: '' });
+              setSelectedFile(null);
+            }}>×</button>
+            <div className="create-post">
+              <form onSubmit={handlePostSubmit}>
+                <div className="file-upload-container">
+                  <input 
+                    type="file" 
+                    accept={fileType === 'image' ? 'image/*' : 'video/mp4'} // Restrict video to MP4 format
+                    onChange={e => setSelectedFile(e.target.files[0])} 
+                  />
+                  <button 
+                    type="button" 
+                    className="clear-file-btn" 
+                    onClick={() => setSelectedFile(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="file-type-selection">
+                  <label>
+                    <input 
+                      type="radio" 
+                      value="image" 
+                      checked={fileType === 'image'} 
+                      onChange={() => setFileType('image')} 
+                    />
+                    Image
+                  </label>
+                  <label>
+                    <input 
+                      type="radio" 
+                      value="video" 
+                      checked={fileType === 'video'} 
+                      onChange={() => setFileType('video')} 
+                    />
+                    Video
+                  </label>
+                </div>
+                <textarea
+                  placeholder="What's on your mind?"
+                  value={newPost.description}
+                  onChange={e => setNewPost({ description: e.target.value })}
+                />
+                <button type="submit" disabled={loading}>
+                  {loading ? 'Posting...' : 'Share Post'}
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="feed-container">
+        <div className="main-content">
+
+          <div className="posts">
+            {posts.map(post => (
+              <div key={`${post.author}-${post.contentHash}`} className="post">
+                <div className="post-header">
+                  <span>{post.authorUsername || 'Anonymous'}</span>
+                  <div className="post-actions-dropdown">
+                    <div className="timestamp">
+                      <span>{new Date(Number(post.timestamp) * 1000).toLocaleString()}</span>
+                    </div>
+                    <button
+                      className="post-actions-trigger"
+                      onClick={() => setShowPostActions(prev => ({
+                        ...prev,
+                        [post.contentHash]: !prev[post.contentHash]
+                      }))}
+                    >
+                      ⋮
+                    </button>
+                    {showPostActions[post.contentHash] && (
+                      <div className="post-actions-menu">
+                        <button 
+                          onClick={() => handleDownloadPost(post)}
+                          disabled={downloadLoading[post.contentHash]}
+                        >
+                          {downloadLoading[post.contentHash] ? 'Downloading...' : '⬇️ Download Post'}
+                        </button>
+                        <button onClick={() => handleSharePost(post)}>
+                        📤 Share Post
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="post-content">
+                  {post.fileExtension.match(/(mp4|avi|mov|mkv|webm)/) ? (
+                    <video controls width="100%">
+                      <source src={post.imageUrl} type={`video/${post.fileExtension}`} />
+                      Your browser does not support the video tag.
+                    </video>
+                  ) : (
+                    <img src={post.imageUrl} alt="Post content" />
+                  )}
+                  <p>{post.description}</p>
+                </div>
+                <div className="post-stats">
+                  <button 
+                    onClick={() => handleLike(post.contentHash)}
+                    disabled={likeLoading[post.contentHash]}
+                    className="like-button"
+                  >
+                    ❤️ {likeLoading[post.contentHash] ? 'Liking...' : `${post.likesCount} likes`}
+                  </button>
+                  <button 
+                    onClick={() => setShowCommentForm(prev => ({ 
+                      ...prev, 
+                      [post.contentHash]: !prev[post.contentHash] 
+                    }))}
+                    className="comment-button"
+                  >
+                    💬 {post.commentCount} comments
+                  </button>
+                </div>
+    
+                {showCommentForm[post.contentHash] && (
+                  <div className="comment-section">
+                    <div className="comment-form">
+                      <textarea
+                        value={commentText[post.contentHash] || ''}
+                        onChange={(e) => setCommentText(prev => ({
+                          ...prev,
+                          [post.contentHash]: e.target.value
+                        }))}
+                        placeholder="Write a comment..."
+                      />
+                      <button onClick={() => handleComment(post.contentHash)}>
+                        Post Comment
+                      </button>
+                    </div>
+
+                    <div className="comments-list">
+                      {post.comments.map((comment, index) => (
+                        <div key={index} className="comment">
+                          <div><b>{comment.username}:</b>{comment.text}
+                       </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </>
+  );
+};
+
+export default Feed;
